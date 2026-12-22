@@ -1,0 +1,202 @@
+name: dos2unix
+title: dos2unix
+summary: Converts line breaks in text files between DOS, Unix and old Mac OS format, with unix2dos, mac2unix and unix2mac.
+homepage: https://waterlander.net/dos2unix/
+license: BSD-2-Clause
+upstream:
+  source: html-index
+  url: https://waterlander.net/dos2unix/files/
+  # The index lists releases without dates, so the tarball's Last-Modified
+  # header is the release date. Betas do not match the pattern.
+  pattern: 'href="dos2unix-(\d+\.\d+\.\d+)\.tar\.gz"'
+  versioning: semver
+  version: "7.5.8"
+  artifact:
+    url: https://waterlander.net/dos2unix/files/dos2unix-{version}.tar.gz
+    signature: https://waterlander.net/dos2unix/files/dos2unix-{version}.tar.gz.asc
+    sha256: 2f45beb650f3e84c3b8ae7f284d250c270166d0e1bba5a023e1cc64e1f6c4232
+image:
+  # No cmd: without arguments dos2unix converts standard input to standard
+  # output.
+  entrypoint: [dos2unix]
+test:
+  - |
+    # Each program names itself after the name it was started with.
+    for tool in dos2unix unix2dos mac2unix unix2mac; do
+      "$tool" --version > "$tool.txt"
+      case "$(head -n 1 "$tool.txt")" in
+        "$tool $VERSION ("*")") ;;
+        *) cat "$tool.txt" >&2; echo "expected $tool $VERSION" >&2; exit 1 ;;
+      esac
+      for line in 'With Unicode UTF-16 support.' \
+        'With support to preserve the user and group ownership of files.'; do
+        grep -Fqx "$line" "$tool.txt" \
+          || { cat "$tool.txt" >&2; echo "$tool --version lacks: $line" >&2; exit 1; }
+      done
+      if [ "$(command -v "$tool")" != "/usr/local/bin/$tool" ]; then
+        echo "expected /usr/local/bin/$tool, got $(command -v "$tool")" >&2
+        exit 1
+      fi
+    done
+  - |
+    # Conversion in place, as a user who owns the files but is not UID 1000.
+    check() {
+      if ! cmp -s "$1" "$2"; then
+        echo "$2 is not what was expected:" >&2
+        od -c "$1" >&2
+        echo "got:" >&2
+        od -c "$2" >&2
+        exit 1
+      fi
+    }
+    printf 'one\ntwo\n\nfour\n' > unix.txt
+    printf 'one\r\ntwo\r\n\r\nfour\r\n' > dos.txt
+    printf 'one\rtwo\r\rfour\r' > mac.txt
+    convert() {
+      cp "$2" "in $1.txt"
+      chmod 640 "in $1.txt"
+      "$1" "in $1.txt" 2> message.txt || { cat message.txt >&2; exit 1; }
+      check "$3" "in $1.txt"
+      printf '%s: converting file in %s.txt to %s format...\n' "$1" "$1" "$4" > expected.txt
+      check expected.txt message.txt
+      owner="$(stat -c '%u:%g %a' "in $1.txt")"
+      if [ "$owner" != "$(id -u):$(id -g) 640" ]; then
+        echo "$1: expected $(id -u):$(id -g) 640, got $owner" >&2
+        exit 1
+      fi
+    }
+    convert dos2unix dos.txt unix.txt Unix
+    convert unix2dos unix.txt dos.txt DOS
+    convert mac2unix mac.txt unix.txt Unix
+    convert unix2mac unix.txt mac.txt Mac
+    # -k keeps the modification time.
+    cp dos.txt keep.txt
+    touch -t 200102030405.06 keep.txt
+    before="$(stat -c %Y keep.txt)"
+    dos2unix -q -k keep.txt
+    check unix.txt keep.txt
+    after="$(stat -c %Y keep.txt)"
+    if [ "$before" != "$after" ]; then
+      echo "-k: expected modification time $before, got $after" >&2
+      exit 1
+    fi
+  - |
+    check() {
+      if ! cmp -s "$1" "$2"; then
+        echo "$2 is not what was expected:" >&2
+        od -c "$1" >&2
+        echo "got:" >&2
+        od -c "$2" >&2
+        exit 1
+      fi
+    }
+    printf 'one\r\ntwo\r\n' > source.txt
+    cp source.txt copy.txt
+    printf 'one\ntwo\n' > expected.txt
+    # Standard input to standard output, without messages.
+    dos2unix < source.txt > filtered.txt 2> message.txt || { cat message.txt >&2; exit 1; }
+    check expected.txt filtered.txt
+    if [ -s message.txt ]; then cat message.txt >&2; exit 1; fi
+    # To a new file and to standard output, with the input left as it was.
+    dos2unix -n source.txt new.txt 2> message.txt || { cat message.txt >&2; exit 1; }
+    check expected.txt new.txt
+    dos2unix -q -O source.txt > stdout.txt
+    check expected.txt stdout.txt
+    check copy.txt source.txt
+    # -e adds the line break that the last line lacks.
+    printf 'one\r\ntwo' > open.txt
+    dos2unix -q -e open.txt
+    check expected.txt open.txt
+    # A symbolic link is skipped, unless -F converts its target.
+    ln -s source.txt link.txt
+    dos2unix link.txt 2> message.txt || { cat message.txt >&2; exit 1; }
+    printf 'dos2unix: Skipping symbolic link link.txt.\n' > expected-message.txt
+    check expected-message.txt message.txt
+    check copy.txt source.txt
+    dos2unix -q -F link.txt
+    check expected.txt source.txt
+    if [ ! -L link.txt ]; then echo "-F replaced the symbolic link" >&2; exit 1; fi
+  - |
+    check() {
+      if ! cmp -s "$1" "$2"; then
+        echo "$2 is not what was expected:" >&2
+        od -c "$1" >&2
+        echo "got:" >&2
+        od -c "$2" >&2
+        exit 1
+      fi
+    }
+    # UTF-16 with a byte order mark becomes UTF-8 without one.
+    printf '\377\376c\000a\000f\000\351\000\r\000\n\000' > utf16.txt
+    dos2unix utf16.txt 2> message.txt || { cat message.txt >&2; exit 1; }
+    printf 'caf\303\251\n' > expected.txt
+    check expected.txt utf16.txt
+    printf 'dos2unix: converting UTF-16LE file utf16.txt to UTF-8 Unix format...\n' > expected-message.txt
+    check expected-message.txt message.txt
+    # dos2unix removes a UTF-8 byte order mark, unless -b keeps it.
+    printf '\357\273\277caf\303\251\r\n' > bom.txt
+    cp bom.txt keep.txt
+    dos2unix -q bom.txt
+    check expected.txt bom.txt
+    dos2unix -q -b keep.txt
+    printf '\357\273\277caf\303\251\n' > expected.txt
+    check expected.txt keep.txt
+    # -850 converts DOS code page 850 to ISO 8859-1.
+    printf 'caf\202\r\n' > cp850.txt
+    dos2unix -q -850 cp850.txt
+    printf 'caf\351\n' > expected.txt
+    check expected.txt cp850.txt
+  - |
+    check() {
+      if ! cmp -s "$1" "$2"; then
+        echo "$2 is not what was expected:" >&2
+        cat "$1" >&2
+        echo "got:" >&2
+        cat "$2" >&2
+        exit 1
+      fi
+    }
+    mkdir info
+    printf 'one\r\ntwo\r\n' > info/dos.txt
+    printf 'one\ntwo\nthree\n' > info/unix.txt
+    printf 'one\r\ntwo\nthree\r' > info/mixed.txt
+    printf 'one\000\r\n' > info/data.bin
+    cp info/data.bin data.bin
+    # -i counts the DOS, Unix and Mac line breaks and converts nothing.
+    dos2unix -i info/dos.txt info/unix.txt info/mixed.txt info/data.bin > table.txt
+    printf '  %6u  %6u  %6u  no_bom    %-6s  %s\n' \
+      2 0 0 text info/dos.txt \
+      0 3 0 text info/unix.txt \
+      1 1 1 text info/mixed.txt \
+      1 0 0 binary info/data.bin > expected.txt
+    check expected.txt table.txt
+    # -ic prints the names of the text files with DOS line breaks.
+    dos2unix -ic info/* > names.txt
+    printf 'info/dos.txt\ninfo/mixed.txt\n' > expected.txt
+    check expected.txt names.txt
+    # A binary file is skipped, which is an error only with --error-binary.
+    dos2unix info/data.bin 2> message.txt || { cat message.txt >&2; exit 1; }
+    printf 'dos2unix: Binary symbol 0x00 found at line 1\ndos2unix: Skipping binary file info/data.bin\n' > expected.txt
+    check expected.txt message.txt
+    if ! cmp data.bin info/data.bin; then echo "a skipped file was changed" >&2; exit 1; fi
+    if dos2unix --error-binary info/data.bin 2> message.txt; then
+      cat message.txt >&2
+      echo "--error-binary: expected a non-zero exit status" >&2
+      exit 1
+    fi
+    if dos2unix missing.txt 2> message.txt; then
+      cat message.txt >&2
+      echo "missing file: expected a non-zero exit status" >&2
+      exit 1
+    fi
+examples:
+  - title: Convert files in place to Unix line breaks
+    command: docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/work" ghcr.io/randomcontainers/dos2unix setup.sh notes.txt
+  - title: Convert a file in place to DOS line breaks
+    command: docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/work" --entrypoint unix2dos ghcr.io/randomcontainers/dos2unix readme.txt
+  - title: Write the result to a new file and keep the original
+    command: docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/work" ghcr.io/randomcontainers/dos2unix -n windows.csv unix.csv
+  - title: Convert standard input to standard output
+    command: docker run --rm -i ghcr.io/randomcontainers/dos2unix < windows.csv > unix.csv
+  - title: Count the DOS, Unix and Mac line breaks in each file
+    command: docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/work" ghcr.io/randomcontainers/dos2unix -i setup.sh notes.txt
