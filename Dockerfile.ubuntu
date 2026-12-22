@@ -1,0 +1,123 @@
+# syntax=docker/dockerfile:1.27.0@sha256:bde3983e9c939224420ddaf6b784cc30e09b035a4dea01f581230c50809f372e
+# check=error=true
+
+ARG BASE_IMAGE=ubuntu:26.04
+
+FROM ${BASE_IMAGE} AS source
+ARG DEBIAN_FRONTEND=noninteractive
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends gpgv \
+ && rm -rf /var/lib/apt/lists/*
+ARG VERSION
+ARG SOURCE_SHA256
+ADD --checksum=sha256:${SOURCE_SHA256} https://waterlander.net/dos2unix/files/dos2unix-${VERSION}.tar.gz /src/
+ADD https://waterlander.net/dos2unix/files/dos2unix-${VERSION}.tar.gz.asc /src/
+# Erwin Waterlander's signing key since dos2unix 7.5.8, fingerprint
+# B05C 1F8E AF96 9131 EEF7 193E C0EC E121 2D2B 0526, an Ed25519 key that
+# expires on 2036-12-01. Its announcement is signed with this key and with the
+# one used before: https://waterlander.net/key-transition-2026.txt.asc. A
+# release signed with any other key fails here until that key is added to
+# keys/dos2unix-release.gpg.
+COPY keys/dos2unix-release.gpg /tmp/dos2unix-release.gpg
+WORKDIR /src
+RUN set -eu; \
+    gpgv --keyring /tmp/dos2unix-release.gpg "dos2unix-${VERSION}.tar.gz.asc" "dos2unix-${VERSION}.tar.gz"; \
+    mkdir dos2unix; \
+    tar -xzf "dos2unix-${VERSION}.tar.gz" -C dos2unix --strip-components=1
+
+FROM ${BASE_IMAGE} AS build
+ARG DEBIAN_FRONTEND=noninteractive
+SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
+# The base image's own packages are recorded first so they can be left out of
+# runtime-deps; every image built from this list starts from the same base.
+RUN dpkg-query -W -f '${Package}\n' | LC_ALL=C sort -u > /tmp/base-packages; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends build-essential; \
+    rm -rf /var/lib/apt/lists/*
+COPY --link --from=source /src/dos2unix /src/dos2unix
+WORKDIR /src/dos2unix
+
+# The programs are named one by one because the default target also builds the
+# translations and the manuals. An empty ENABLE_NLS leaves out gettext.
+ARG VERSION
+ARG JOBS
+RUN printf '%s\n' "${VERSION}" | grep -Eqx '[0-9]+\.[0-9]+\.[0-9]+' \
+      || { echo "unexpected VERSION: ${VERSION}" >&2; exit 1; }; \
+    make -j"${JOBS:-$(nproc)}" ENABLE_NLS= prefix=/usr/local \
+      dos2unix unix2dos mac2unix unix2mac; \
+    make ENABLE_NLS= prefix=/usr/local DESTDIR=/out install-bin; \
+    strip --strip-unneeded /out/usr/local/bin/dos2unix /out/usr/local/bin/unix2dos
+
+ARG BASE_IMAGE
+ARG SOURCE_SHA256
+# The first loop checks that owner, mode and time stamp are set through the
+# open file. runtime-deps lists the packages that own the libraries dos2unix
+# loads, minus the base image's packages, plus the packages in
+# runtime-deps.ubuntu, which is empty.
+# NOTICES keeps the first comment that names a copyright or the public domain
+# from each source file, so that a file with other terms in a later release is
+# not missed.
+RUN --mount=type=bind,source=runtime-deps.ubuntu,target=/tmp/runtime-deps.extra \
+    for tool in dos2unix unix2dos; do \
+      nm -D "/out/usr/local/bin/$tool" > /tmp/symbols; \
+      for symbol in fchown fchmod futimens; do \
+        grep -Eq " U $symbol(@|\$)" /tmp/symbols \
+          || { cat /tmp/symbols >&2; echo "$tool does not use $symbol" >&2; exit 1; }; \
+      done; \
+    done; \
+    test "$(readlink /out/usr/local/bin/mac2unix)" = dos2unix; \
+    test "$(readlink /out/usr/local/bin/unix2mac)" = unix2dos; \
+    /out/usr/local/bin/dos2unix --version > /tmp/dos2unix-version; \
+    for line in "dos2unix ${VERSION} (" 'With Unicode UTF-16 support.' 'With support to preserve the user and group ownership'; do \
+      grep -Fq "$line" /tmp/dos2unix-version \
+        || { cat /tmp/dos2unix-version >&2; echo "dos2unix --version lacks: $line" >&2; exit 1; }; \
+    done; \
+    meta=/out/usr/local/share/randomcontainers/dos2unix; \
+    mkdir -p "$meta/licenses"; \
+    grep -Fq 'distributed under FreeBSD style license' COPYING.txt \
+      || { echo 'COPYING.txt has changed; recheck the license' >&2; exit 1; }; \
+    cp COPYING.txt "$meta/licenses/"; \
+    for f in *.c *.h; do \
+      awk '/\/\*/ { c = 1; b = "" } c { b = b $0 "\n" } c && /\*\// { c = 0; if (b ~ /[Cc]opyright|COPYRIGHT|public domain/) { printf "%s", b; exit } }' \
+        "$f" > /tmp/notice; \
+      if [ -s /tmp/notice ]; then printf '%s:\n\n' "$f"; cat /tmp/notice; echo; fi; \
+    done > "$meta/licenses/NOTICES"; \
+    for f in common.c dos2unix.c unix2dos.c querycp.c; do \
+      grep -Fqx "$f:" "$meta/licenses/NOTICES" \
+        || { cat "$meta/licenses/NOTICES" >&2; echo "NOTICES has no entry for $f" >&2; exit 1; }; \
+    done; \
+    echo "${VERSION}" > "$meta/version"; \
+    printf '%s\n' \
+      "https://waterlander.net/dos2unix/files/dos2unix-${VERSION}.tar.gz" \
+      "https://waterlander.net/dos2unix/files/dos2unix-${VERSION}.tar.gz.asc" \
+      > "$meta/source"; \
+    { \
+      echo "base: ${BASE_IMAGE}"; \
+      echo "source-sha256: ${SOURCE_SHA256}"; \
+      echo "compiler: $(cc --version | head -n 1)"; \
+      echo "make: ENABLE_NLS= prefix=/usr/local"; \
+      cat /tmp/dos2unix-version; \
+    } > "$meta/buildinfo"; \
+    ldd /out/usr/local/bin/dos2unix /out/usr/local/bin/unix2dos > /tmp/ldd; \
+    if grep 'not found' /tmp/ldd; then exit 1; fi; \
+    awk '$2 == "=>" && $3 ~ /^\// { print $3 }' /tmp/ldd | LC_ALL=C sort -u > /tmp/libs; \
+    test -s /tmp/libs; \
+    while read -r lib; do \
+      real="$(readlink -f "$lib")"; \
+      dpkg-query --search "*${real#/usr}"; \
+    done < /tmp/libs | cut -d: -f1 | LC_ALL=C sort -u | LC_ALL=C comm -23 - /tmp/base-packages > /tmp/elf-deps; \
+    LC_ALL=C sort -u /tmp/elf-deps /tmp/runtime-deps.extra > "$meta/runtime-deps"
+
+FROM ${BASE_IMAGE} AS slim
+ARG DEBIAN_FRONTEND=noninteractive
+RUN --mount=type=bind,from=build,source=/out/usr/local/share/randomcontainers/dos2unix/runtime-deps,target=/tmp/runtime-deps \
+    set -eu; \
+    apt-get update; \
+    xargs apt-get install -y --no-install-recommends ca-certificates tini tzdata < /tmp/runtime-deps; \
+    rm -rf /var/lib/apt/lists/*; \
+    install -d -m 1777 /work /cache
+COPY --link --from=build /out/usr/local/ /usr/local/
+ENV LANG=C.UTF-8 XDG_CACHE_HOME=/cache
+WORKDIR /work
+USER 1000:1000
+ENTRYPOINT ["tini", "--", "dos2unix"]
