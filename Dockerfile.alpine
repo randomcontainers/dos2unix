@@ -1,0 +1,115 @@
+# syntax=docker/dockerfile:1.27.0@sha256:bde3983e9c939224420ddaf6b784cc30e09b035a4dea01f581230c50809f372e
+# check=error=true
+
+ARG BASE_IMAGE=alpine:3.24
+
+FROM ${BASE_IMAGE} AS source
+RUN apk add --no-cache gpgv
+ARG VERSION
+ARG SOURCE_SHA256
+ADD --checksum=sha256:${SOURCE_SHA256} https://waterlander.net/dos2unix/files/dos2unix-${VERSION}.tar.gz /src/
+ADD https://waterlander.net/dos2unix/files/dos2unix-${VERSION}.tar.gz.asc /src/
+# Erwin Waterlander's signing key since dos2unix 7.5.8, fingerprint
+# B05C 1F8E AF96 9131 EEF7 193E C0EC E121 2D2B 0526, an Ed25519 key that
+# expires on 2036-12-01. Its announcement is signed with this key and with the
+# one used before: https://waterlander.net/key-transition-2026.txt.asc. A
+# release signed with any other key fails here until that key is added to
+# keys/dos2unix-release.gpg.
+COPY keys/dos2unix-release.gpg /tmp/dos2unix-release.gpg
+WORKDIR /src
+RUN set -eu; \
+    gpgv --keyring /tmp/dos2unix-release.gpg "dos2unix-${VERSION}.tar.gz.asc" "dos2unix-${VERSION}.tar.gz"; \
+    mkdir dos2unix; \
+    tar -xzf "dos2unix-${VERSION}.tar.gz" -C dos2unix --strip-components=1
+
+FROM ${BASE_IMAGE} AS build
+SHELL ["/bin/ash", "-euo", "pipefail", "-c"]
+RUN apk add --no-cache \
+      build-base \
+      scanelf
+COPY --link --from=source /src/dos2unix /src/dos2unix
+WORKDIR /src/dos2unix
+
+# The programs are named one by one because the default target also builds the
+# translations and the manuals. An empty ENABLE_NLS leaves out gettext.
+# dos2unix sets the time stamp (-k) through the open file only when
+# _POSIX_C_SOURCE is at least 200809L, and by file name otherwise. glibc's
+# headers define it, musl's do not.
+ARG VERSION
+ARG JOBS
+RUN printf '%s\n' "${VERSION}" | grep -Eqx '[0-9]+\.[0-9]+\.[0-9]+' \
+      || { echo "unexpected VERSION: ${VERSION}" >&2; exit 1; }; \
+    defs='-D_GNU_SOURCE -D_POSIX_C_SOURCE=200809L'; \
+    make -j"${JOBS:-$(nproc)}" ENABLE_NLS= DEFS_USER="$defs" prefix=/usr/local \
+      dos2unix unix2dos mac2unix unix2mac; \
+    make ENABLE_NLS= DEFS_USER="$defs" prefix=/usr/local DESTDIR=/out install-bin; \
+    strip --strip-unneeded /out/usr/local/bin/dos2unix /out/usr/local/bin/unix2dos
+
+ARG BASE_IMAGE
+ARG SOURCE_SHA256
+# The first loop checks that owner, mode and time stamp are set through the
+# open file. runtime-deps lists the so: names dos2unix needs, plus the packages
+# in runtime-deps.alpine, which is empty.
+# NOTICES keeps the first comment that names a copyright or the public domain
+# from each source file, so that a file with other terms in a later release is
+# not missed.
+RUN --mount=type=bind,source=runtime-deps.alpine,target=/tmp/runtime-deps.extra \
+    for tool in dos2unix unix2dos; do \
+      nm -D "/out/usr/local/bin/$tool" > /tmp/symbols; \
+      for symbol in fchown fchmod futimens; do \
+        grep -Eq " U $symbol(@|\$)" /tmp/symbols \
+          || { cat /tmp/symbols >&2; echo "$tool does not use $symbol" >&2; exit 1; }; \
+      done; \
+    done; \
+    test "$(readlink /out/usr/local/bin/mac2unix)" = dos2unix; \
+    test "$(readlink /out/usr/local/bin/unix2mac)" = unix2dos; \
+    /out/usr/local/bin/dos2unix --version > /tmp/dos2unix-version; \
+    for line in "dos2unix ${VERSION} (" 'With Unicode UTF-16 support.' 'With support to preserve the user and group ownership'; do \
+      grep -Fq "$line" /tmp/dos2unix-version \
+        || { cat /tmp/dos2unix-version >&2; echo "dos2unix --version lacks: $line" >&2; exit 1; }; \
+    done; \
+    meta=/out/usr/local/share/randomcontainers/dos2unix; \
+    mkdir -p "$meta/licenses"; \
+    grep -Fq 'distributed under FreeBSD style license' COPYING.txt \
+      || { echo 'COPYING.txt has changed; recheck the license' >&2; exit 1; }; \
+    cp COPYING.txt "$meta/licenses/"; \
+    for f in *.c *.h; do \
+      awk '/\/\*/ { c = 1; b = "" } c { b = b $0 "\n" } c && /\*\// { c = 0; if (b ~ /[Cc]opyright|COPYRIGHT|public domain/) { printf "%s", b; exit } }' \
+        "$f" > /tmp/notice; \
+      if [ -s /tmp/notice ]; then printf '%s:\n\n' "$f"; cat /tmp/notice; echo; fi; \
+    done > "$meta/licenses/NOTICES"; \
+    for f in common.c dos2unix.c unix2dos.c querycp.c; do \
+      grep -Fqx "$f:" "$meta/licenses/NOTICES" \
+        || { cat "$meta/licenses/NOTICES" >&2; echo "NOTICES has no entry for $f" >&2; exit 1; }; \
+    done; \
+    echo "${VERSION}" > "$meta/version"; \
+    printf '%s\n' \
+      "https://waterlander.net/dos2unix/files/dos2unix-${VERSION}.tar.gz" \
+      "https://waterlander.net/dos2unix/files/dos2unix-${VERSION}.tar.gz.asc" \
+      > "$meta/source"; \
+    { \
+      echo "base: ${BASE_IMAGE}"; \
+      echo "source-sha256: ${SOURCE_SHA256}"; \
+      echo "compiler: $(cc --version | head -n 1)"; \
+      echo "make: ENABLE_NLS= DEFS_USER='-D_GNU_SOURCE -D_POSIX_C_SOURCE=200809L' prefix=/usr/local"; \
+      cat /tmp/dos2unix-version; \
+    } > "$meta/buildinfo"; \
+    scanelf --needed --nobanner --format '%n#p' --recursive /out/usr/local | tr ',' '\n' | LC_ALL=C sort -u > /tmp/needed; \
+    grep -q '^libc\.musl-' /tmp/needed; \
+    while read -r so; do \
+      if [ -n "$so" ] && [ -z "$(find /out -name "$so" -print -quit)" ]; then echo "so:$so"; fi; \
+    done < /tmp/needed > /tmp/elf-deps; \
+    LC_ALL=C sort -u /tmp/elf-deps /tmp/runtime-deps.extra > "$meta/runtime-deps"
+
+FROM ${BASE_IMAGE} AS slim
+RUN --mount=type=bind,from=build,source=/out/usr/local/share/randomcontainers/dos2unix/runtime-deps,target=/tmp/runtime-deps \
+    set -eu; \
+    xargs apk add --no-cache ca-certificates tini tzdata < /tmp/runtime-deps; \
+    addgroup -g 1000 app; \
+    adduser -D -u 1000 -G app app; \
+    install -d -m 1777 /work /cache
+COPY --link --from=build /out/usr/local/ /usr/local/
+ENV LANG=C.UTF-8 XDG_CACHE_HOME=/cache
+WORKDIR /work
+USER 1000:1000
+ENTRYPOINT ["tini", "--", "dos2unix"]
